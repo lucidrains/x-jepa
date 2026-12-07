@@ -662,7 +662,7 @@ class TestTimeAdapter:
         if self.agent.is_transition_action_space_raw:
             return actions
 
-        actions = rearrange(actions, 'b d -> b 1 d')
+        actions = rearrange(actions, 'b ... -> b 1 ...')
         encoded = self.agent.encode_actions(actions)
 
         if self.agent.transition_action_space == 'global':

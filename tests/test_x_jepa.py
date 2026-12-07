@@ -4030,3 +4030,202 @@ def test_agent_uvfa_custom_discount_factors_e2e(value_network_type, transition_t
             discount_factor = discount
         )
         assert planned.shape == (2, 2, 1)
+
+
+@param('transition_action_space', ('local', 'global'))
+def test_discrete_cem_planning_on_manifold(transition_action_space):
+    dim, num_actions, horizon = 32, 6, 6
+
+    agent = Agent(
+        state_encoder = nn.Linear(8, dim),
+        action_encoder = nn.Embedding(num_actions, dim),
+        action_decoder = nn.Linear(16, num_actions),
+        model = Transformer(dim = dim, depth = 1, causal = True),
+        dim_action = num_actions,
+        dim_action_latent = 16,
+        continuous_actions = False,
+        transition_action_space = transition_action_space,
+        add_reflexive_actor = True
+    )
+
+    states = torch.randn(4, 1, 8)
+    actions = torch.empty(4, 0, num_actions)
+    target_seq = tensor([
+        [0, 2, 5, 1, 4, 3],
+        [3, 1, 4, 0, 2, 5],
+        [5, 3, 0, 2, 1, 4],
+        [2, 4, 1, 5, 3, 0]
+    ])
+
+    # validate multi-generation categorical CEM converges on non-repeating targets
+    # (6^6 = 46,656 sequences, action repeat disabled)
+
+    if transition_action_space == 'local':
+        all_action_latents = agent.to_action_latent(agent.encode_actions(torch.arange(num_actions))).detach()
+
+        def sequence_fitness(actions):
+            picked = torch.cdist(actions, all_action_latents).argmin(dim = -1)
+            return (picked == rearrange(target_seq, 'b h -> b 1 h')).float().sum(dim = -1)
+
+        planned_gen1 = agent.plan(
+            states = states,
+            actions = actions,
+            fitness_fn = sequence_fitness,
+            horizon = horizon,
+            pop_size = 64,
+            generations = 1,
+            discrete_cem = True
+        )
+
+        planned = agent.plan(
+            states = states,
+            actions = actions,
+            fitness_fn = sequence_fitness,
+            horizon = horizon,
+            pop_size = 64,
+            generations = 8,
+            elite_frac = 0.25,
+            cem_ema_decay = 0.7,
+            discrete_cem = True
+        )
+
+        assert planned.shape == (4, horizon) and planned.dtype == torch.long
+        assert (planned == target_seq).float().mean() > (planned_gen1 == target_seq).float().mean()
+        assert torch.equal(planned, target_seq)
+
+    # prior probabilities, action-repeat exploration, reflexive actor seeding, and 1D discrete TTA
+
+    prior = torch.randn(4, num_actions).softmax(dim = -1)
+
+    planned_prior = agent.plan(
+        states = states,
+        actions = actions,
+        fitness_fn = lambda actions: actions.sum(dim = (-2, -1)),
+        horizon = 4,
+        pop_size = 24,
+        generations = 2,
+        discrete_cem = True,
+        discrete_prior_probs = prior,
+        discrete_action_repeat_frac = 0.25
+    )
+    assert planned_prior.shape == (4, 4) and planned_prior.dtype == torch.long
+
+    planned_actor = agent.plan(
+        states = states,
+        actions = actions,
+        fitness_fn = lambda actions: actions.sum(dim = (-2, -1)),
+        horizon = 4,
+        pop_size = 16,
+        generations = 2,
+        discrete_cem = True,
+        seed_with_actor = 'reflexive'
+    )
+    assert planned_actor.shape == (4, 4) and planned_actor.dtype == torch.long
+
+    with agent.test_time_adapter(lora_last_swiglu_ffn = True, lora_rank = 4) as adapter:
+        loss = adapter.observe(
+            step = 0,
+            state = states[:, 0],
+            action = tensor([1, 2, 3, 4]),
+            next_state = states[:, 0]
+        )
+        assert torch.isfinite(loss)
+
+
+def test_discrete_cem_plans_optimal_actions_in_world_model():
+    from x_jepa.x_jepa import calc_returns
+
+    dim, num_actions, best_action = 16, 4, 2
+
+    agent = Agent(
+        state_encoder = nn.Linear(num_actions, dim),
+        action_encoder = nn.Embedding(num_actions, dim),
+        action_decoder = nn.Linear(8, num_actions),
+        model = Transformer(dim = dim, depth = 1, causal = True),
+        dim_action = num_actions,
+        dim_action_latent = 8,
+        continuous_actions = False,
+        transition_action_space = 'local',
+        reward_pred_loss_weight = 4.,
+        discount_pred_loss_weight = 1.,
+        value_loss_weight = 1.,
+        discount_factor = 0.9
+    )
+
+    opt = torch.optim.Adam(agent.parameters(), lr = 1e-2)
+
+    for _ in range(80):
+        acts = torch.randint(0, num_actions, (16, 5))
+        state = torch.randn(16, num_actions) * 0.2
+        state_seq = [state]
+
+        for t in range(4):
+            state = 0.5 * state + F.one_hot(acts[:, t], num_actions).float()
+            state_seq.append(state)
+
+        states = torch.stack(state_seq, dim = 1)
+        rewards = torch.where(acts == best_action, 1., -1.)
+        dones = torch.zeros_like(rewards)
+        returns = calc_returns(rewards, dones.bool(), torch.zeros(16), 0.9)
+
+        loss, _ = agent(states, acts, rewards = rewards, dones = dones, returns = returns)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        agent.update()
+
+    agent.eval()
+
+    start_states = torch.randn(4, 1, num_actions) * 0.2
+    empty_actions = torch.empty(4, 0, num_actions)
+
+    planned = agent.plan(
+        states = start_states,
+        actions = empty_actions,
+        horizon = 3,
+        pop_size = 32,
+        generations = 5,
+        discrete_cem = True
+    )
+
+    assert planned.shape == (4, 3) and planned.dtype == torch.long
+    assert (planned[:, 0] == best_action).all()
+    assert (planned == best_action).float().mean() >= 0.8
+
+
+def test_learnability_gate_noisy_tv():
+    from x_jepa import LearnableNovelty, LearnableNoveltyReward
+    from x_jepa.intrinsic import CoinFlipNetwork
+
+    dim = 8
+
+    novelty = LearnableNovelty(
+        dim_data = dim,
+        mlp_reservoir_dim = 48,
+        mlp_reservoir_layers = 3,
+        ridge_penalty = 0.1,
+        target_scale = 0.08,
+        eta = 10.,
+        use_loo = True
+    )
+
+    assert novelty(torch.randn(2, dim), torch.randn(2, dim)).item() == 0.
+
+    gate_mod = LearnableNoveltyReward(novelty, horizon = 1, clamp_min = None)
+
+    t = torch.linspace(0., 8., 49).unsqueeze(-1)
+    seq_struct = torch.sin(t * torch.arange(1, dim + 1, dtype = torch.float32) * 0.35) * 0.5
+    seq_static = seq_struct[:1].repeat(49, 1)
+    seq_tv_full = torch.randn(49, dim) * 4.
+    seq_tv_corner = seq_struct[:1].repeat(49, 1)
+    seq_tv_corner[:, dim // 2:] = torch.randn(49, dim - dim // 2) * 4.
+
+    windows = torch.stack((seq_struct, seq_static, seq_tv_full, seq_tv_corner))
+    g_struct, g_static, g_tv_full, g_tv_corner = gate_mod.learnability_gate(windows).tolist()
+
+    assert g_struct == 1.
+    assert g_static == 0. and g_tv_full == 0. and g_tv_corner == 0.
+    assert gate_mod.learnability_gate(windows, saturation = 0.).tolist() == [1., 0., 0., 0.]
+
+    cf = CoinFlipNetwork(net = nn.Linear(dim, dim), dim = dim)
+    assert cf.compute_bonus(torch.randn(2, 5, dim)).shape == (2, 5)

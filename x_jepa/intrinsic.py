@@ -113,6 +113,8 @@ class LearnableNovelty(Module):
         reservoir_out, targets = reservoir_out.float(), targets.float()
 
         num_samples, dim = reservoir_out.shape
+        if num_samples < 3:
+            return reservoir_out.new_tensor(0.)
 
         # H in paper
 
@@ -234,6 +236,24 @@ class LearnableNoveltyReward(Module):
 
         scores = torch.nan_to_num(scores, nan = 0., posinf = 0., neginf = 0.)
         return inverse_pack(scores, '*').to(orig_device)
+
+    @torch.no_grad()
+    def learnability_gate(
+        self,
+        trajectories,
+        *,
+        threshold = 0.15,
+        saturation = 0.15
+    ):
+        assert saturation >= 0.
+        assert not exists(self.clamp_min) or threshold >= self.clamp_min, 'threshold cannot be below clamp_min'
+
+        scores = self.score(trajectories)
+
+        if saturation == 0.:
+            return (scores > threshold).float()
+
+        return ((scores - threshold) / saturation).clamp(0., 1.)
 
     @torch.no_grad()
     def continuation_reward(self, history, future):
@@ -378,8 +398,9 @@ class CoinFlipNetwork(Module):
         if not self.training:
             return
 
-        batch_mean = prior_out.mean(dim = 0)
-        batch_var = prior_out.var(dim = 0, unbiased = False)
+        flat_prior = rearrange(prior_out, '... d -> (...) d')
+        batch_mean = flat_prior.mean(dim = 0)
+        batch_var = flat_prior.var(dim = 0, unbiased = False)
 
         self.prior_mean.lerp_(batch_mean, 1 - self.prior_decay)
         self.prior_var.lerp_(batch_var, 1 - self.prior_decay)

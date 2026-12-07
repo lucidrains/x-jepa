@@ -3092,7 +3092,11 @@ class Agent(Module):
         risk_factor: float | Tensor | None = None, # deprecated alias for transition_risk_factor
         value_risk_factor: float | Tensor | None = None,
         discount_factor: float | Tensor | None = None,
-        plan_lookahead: int | None = None # prefix transition only - steps to predict per re-anchored pass, defaults to the full horizon in one parallel pass; fall back to fewer and redo the prediction until the horizon is covered
+        plan_lookahead: int | None = None, # prefix transition only - steps to predict per re-anchored pass, defaults to the full horizon in one parallel pass; fall back to fewer and redo the prediction until the horizon is covered
+        discrete_cem: bool = False,
+        discrete_prior_probs: Tensor | None = None,
+        discrete_action_repeat_frac: float = 0.,
+        discrete_min_prob: float = 0.02
     ):
         batch, device = first_tensor(states).shape[0], self.device
         state_len, action_len = first_tensor(states).shape[1], actions.shape[1]
@@ -3134,6 +3138,11 @@ class Agent(Module):
         assert action_len == (state_len - 1)
         assert generations > 0
         assert horizon >= 1
+        assert not discrete_cem or (not self.continuous_actions and exists(self.dim_action)), 'discrete_cem requires continuous_actions = False and dim_action to be set'
+        assert not (discrete_cem and has_gradient_steps), 'discrete_cem cannot be combined with gradient_steps'
+        assert not (discrete_cem and exists(latent_action_model)), 'discrete_cem cannot be combined with latent_action_model'
+        assert 0. <= discrete_min_prob < 1.
+        assert 0. <= discrete_action_repeat_frac <= 1.
 
         actions = pad_right_at_dim_to(actions, state_len, dim = 1)
 
@@ -3233,21 +3242,37 @@ class Agent(Module):
 
         num_elites = max(int(elite_frac * pop_size), 1)
 
-        shape = (batch, 1, horizon, dim_action)
+        probs = None
 
-        if exists(seed_action):
-            if seed_action.ndim == 3:
-                seed_action, _ = pack_with_inverse(seed_action, 'b * h d')
+        if discrete_cem:
+            if exists(discrete_prior_probs):
+                probs = discrete_prior_probs.to(device = device, dtype = torch.float32)
 
-            seed_action = rearrange(seed_action, 'b 1 h d -> b 1 h d', b = batch, h = horizon, d = dim_action)
-            means = seed_action.clone()
+                if probs.ndim == 2:
+                    probs = repeat(probs, 'b a -> b h a', h = horizon)
+                elif probs.shape[1] == 1 and horizon > 1:
+                    probs = repeat(probs, 'b 1 a -> b h a', h = horizon)
+
+                assert probs.shape == (batch, horizon, self.dim_action)
+                probs = F.normalize(probs.clamp_min(1e-8), p = 1, dim = -1)
+            else:
+                probs = torch.full((batch, horizon, self.dim_action), 1. / self.dim_action, device = device)
         else:
-            means = torch.rand(shape, device = device) * 2. - 1.
+            shape = (batch, 1, horizon, dim_action)
 
-        # a seed turns CEM into local refinement instead of a blind re-search
-        stds = (torch.full(shape, .5, device = device)
-                if exists(seed_action) else torch.rand(shape, device = device))
-        variances = (stds ** 2).clamp_min(cem_min_var)
+            if exists(seed_action):
+                if seed_action.ndim == 3:
+                    seed_action, _ = pack_with_inverse(seed_action, 'b * h d')
+
+                seed_action = rearrange(seed_action, 'b 1 h d -> b 1 h d', b = batch, h = horizon, d = dim_action)
+                means = seed_action.clone()
+            else:
+                means = torch.rand(shape, device = device) * 2. - 1.
+
+            # a seed turns CEM into local refinement instead of a blind re-search
+            stds = (torch.full(shape, .5, device = device)
+                    if exists(seed_action) else torch.rand(shape, device = device))
+            variances = (stds ** 2).clamp_min(cem_min_var)
 
         # precompute past rnn memories for rnn action latents, repeating to population size
 
@@ -3327,6 +3352,7 @@ class Agent(Module):
         if exists(seed_actor):
             step_state, step_rnn_memories = state_latents, past_rnn_memories
             seeded_actions = []
+            seeded_discrete_ids = [] if discrete_cem else None
             seed_actor_memory = None
             seed_last_action_cond = None
             seed_last_action_tokens = None
@@ -3351,6 +3377,8 @@ class Agent(Module):
                     else:
                         step_action = unpack_actor(rearrange(step_action, 'b 1 -> b 1'))
                         flat_action = rearrange(step_action, 'b p 1 -> (b p)')
+                        if discrete_cem:
+                            seeded_discrete_ids.append(rearrange(step_action, 'b p 1 -> b p').long())
 
                     encoded = self.encode_actions(flat_action)
 
@@ -3505,6 +3533,8 @@ class Agent(Module):
                     seed_last_action_cond = last_seq if self.is_transition_action_space_raw else self.to_action_latent(seed_last_action_tokens)
 
             seeded_actions = stack(seeded_actions, dim = 2)
+            if discrete_cem:
+                seeded_discrete_ids = stack(seeded_discrete_ids, dim = 2)
 
         encoded_goal = None
         goal_latent = None
@@ -3793,13 +3823,45 @@ class Agent(Module):
 
         # iterate
 
+        def sample_discrete_population(probs, is_first):
+            if is_first and exists(seed_actor):
+                return seeded_discrete_ids, seeded_actions
+
+            sampled = torch.multinomial(rearrange(probs, 'b h a -> (b h) a'), pop_size, replacement = True)
+            ids = rearrange(sampled, '(b h) p -> b p h', b = batch, h = horizon)
+
+            if is_first and discrete_action_repeat_frac > 0.:
+                num_repeat = min(max(int(pop_size * discrete_action_repeat_frac), 1), self.dim_action, pop_size)
+                repeat_ids = torch.multinomial(probs[:, 0], num_repeat, replacement = False)
+                ids[:, -num_repeat:] = repeat(repeat_ids, 'b n -> b n h', h = horizon)
+
+            if is_first and exists(seed_action) and include_unperturbed_seed:
+                seed_ids = seed_action.to(device = device, dtype = torch.long)
+                if seed_ids.ndim == 2:
+                    seed_ids = rearrange(seed_ids, 'b h -> b 1 h')
+
+                num_seed = min(seed_ids.shape[1], pop_size)
+                ids[:, :num_seed] = seed_ids[:, :num_seed, :horizon]
+
+            encoded = self.encode_actions(ids)
+
+            if self.transition_action_space == 'global':
+                encoded, unpack_global = pack_with_inverse(encoded, '* h d')
+                encoded = unpack_global(self.action_linear_rnn(encoded, memories = past_rnn_memories))
+
+            return ids, self.to_action_latent(encoded)
+
+        fittest_discrete = None
+
         for generation in range(generations):
             is_first = generation == 0
             is_last = generation == generations - 1
 
             # instantiate population
 
-            if is_first and exists(seed_actor):
+            if discrete_cem:
+                discrete_ids, actions = sample_discrete_population(probs, is_first)
+            elif is_first and exists(seed_actor):
                 actions = seeded_actions
             elif is_first and exists(latent_drawn_actions):
                 actions = latent_drawn_actions
@@ -3809,7 +3871,8 @@ class Agent(Module):
                 if is_first and exists(seed_action) and include_unperturbed_seed:
                     actions[:, :1] = seed_action
 
-            actions = actions.clamp(-1., 1.)
+            if not discrete_cem:
+                actions = actions.clamp(-1., 1.)
 
             # gradient updates for actions
 
@@ -3839,8 +3902,23 @@ class Agent(Module):
             # select the elites
 
             fittest_actions = batched_index_select(actions, elite_indices, dim = 1)
+            if discrete_cem:
+                fittest_discrete = batched_index_select(discrete_ids, elite_indices, dim = 1)
 
             if not is_last:
+                if discrete_cem:
+                    one_hot = F.one_hot(fittest_discrete, self.dim_action).float()
+
+                    if has_cem_temperature:
+                        weights = (fitnesses.gather(-1, elite_indices) * cem_temperature).softmax(dim = -1)
+                        elite_probs = einx.dot('b p, b p h a -> b h a', weights, one_hot)
+                    else:
+                        elite_probs = reduce(one_hot, 'b p h a -> b h a', 'mean')
+
+                    elite_probs = elite_probs * (1. - discrete_min_prob) + discrete_min_prob / self.dim_action
+                    probs.lerp_(elite_probs, cem_ema_decay)
+                    continue
+
                 if has_cem_temperature:
                     elite_fitnesses = fitnesses.gather(-1, elite_indices)
                     weights = (elite_fitnesses * cem_temperature).softmax(dim = -1)
@@ -3865,13 +3943,16 @@ class Agent(Module):
         winning_actions = fittest_actions[:, 0]
         winning_pred_latents = batched_index_select(pred_state_latents, elite_indices[:, :1], dim = 1)[:, 0] if (return_pred_state_latents or return_pred_states) else None
 
-        decoded_actions = winning_actions
+        if discrete_cem:
+            decoded_actions = fittest_discrete[:, 0]
+        else:
+            decoded_actions = winning_actions
 
-        if not is_search_space_raw_action:
-            decoded_actions = self.action_decoder(winning_actions)
+            if not is_search_space_raw_action:
+                decoded_actions = self.action_decoder(decoded_actions)
 
-        if not self.continuous_actions:
-            decoded_actions = decoded_actions.argmax(dim = -1)
+            if not self.continuous_actions:
+                decoded_actions = decoded_actions.argmax(dim = -1)
 
         # return
 
