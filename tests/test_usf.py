@@ -6,7 +6,10 @@ from torch.testing import assert_close
 import einx
 from einops import repeat
 
+from x_jepa.regularizers import SigReg
 from x_jepa.usf import UniversalSuccessorFeatures
+from x_jepa.utils import exists
+from x_jepa.value_networks import resolve_discount
 from x_jepa.x_jepa import Agent, Transformer
 
 
@@ -79,6 +82,25 @@ def test_usf_td_loss_and_uvfa_readout():
 
     usf.update()
 
+    # regularizer trains state latents even when frac_gradient == 0, and discount range samples log-uniformly
+
+    reg_usf = UniversalSuccessorFeatures(
+        dim_state_latent = 4,
+        dim_action = 2,
+        hidden_dim = 8,
+        discount_factor = (0.4, 0.98),
+        frac_gradient = 0.,
+        reg = SigReg(num_slices = 32),
+        reg_weight = 1.
+    )
+    reg_states = (torch.randn(4, 6, 4) * 0.1).requires_grad_()
+    reg_usf.compute_loss(reg_states, torch.randn(4, 5, 2)).backward()
+    assert exists(reg_states.grad) and reg_states.grad.abs().sum() > 0
+
+    sampled = resolve_discount((0.4, 0.98), batch = 2000, sample = True)
+    assert (sampled >= 0.4).all() and (sampled <= 0.98).all()
+    assert (sampled >= 0.9).float().mean().item() > 0.35
+
 
 def test_usf_last_transition_bootstrap():
     torch.manual_seed(0)
@@ -113,6 +135,17 @@ def test_usf_last_transition_bootstrap():
     terminal_expected = F.smooth_l1_loss(torch.zeros_like(states[:, 0]), states[:, 0]) * 0.5
 
     assert_close(terminal_loss, terminal_expected)
+
+    # padded boundary must not bootstrap from zero-padded next actions
+
+    with torch.no_grad():
+        for param in usf.ema_net.ema_model.parameters():
+            param.fill_(10.)
+
+    padded_states = F.pad(states, (0, 0, 0, 2))
+    padded_actions = F.pad(actions, (0, 0, 0, 2))
+    mask = torch.tensor([[True, True, False, False]])
+    assert_close(usf.compute_loss(padded_states, padded_actions, mask = mask), expected)
 
 
 def test_agent_usf_trains_alongside_world_model():

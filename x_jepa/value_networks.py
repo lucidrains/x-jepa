@@ -53,6 +53,10 @@ def resolve_discount(
     assert 0. <= low <= high <= 1., f'discount_factor range ({low}, {high}) must satisfy 0 <= min <= max <= 1'
 
     if sample and exists(batch):
+        if low < high < 1.:
+            log_low, log_high = math.log(1. - high), math.log(1. - low)
+            return 1. - torch.empty((batch,), device = device, dtype = dtype).uniform_(log_low, log_high).exp()
+
         return torch.empty((batch,), device = device, dtype = dtype).uniform_(low, high)
 
     return 0.5 * (low + high)

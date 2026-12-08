@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections import deque
 from typing import NamedTuple
 
@@ -10,7 +11,7 @@ from torch.nn import Module, Parameter
 
 import einx
 from einops import rearrange
-from torch_einops_utils import cross_entropy, safe_cat, safe_stack, slerp
+from torch_einops_utils import cross_entropy, safe_cat, safe_stack, slerp, tree_map_tensor_to_device
 
 # helpers
 
@@ -22,6 +23,17 @@ def default(value, fallback):
 
 def l2norm(tensor):
     return F.normalize(tensor, dim = -1)
+
+def truncated_geometric(remaining, discount, generator = None):
+    u = torch.rand(remaining.shape, generator = generator)
+
+    if discount == 1.:
+        offsets = 1 + (u * remaining).long()
+    else:
+        cdf = (1. - u * (1. - discount ** remaining.float())).clamp(min = 1e-12)
+        offsets = 1 + (cdf.log() / math.log(discount)).long()
+
+    return offsets.clamp(min = 1).minimum(remaining)
 
 # cayley transform -> orthogonal rotation
 
@@ -78,7 +90,7 @@ class HypersphericalInfoNCE(Module):
         return embeds
 
     def score(self, state_embeds, goal_embeds):
-        return einx.dot('... d, ... d -> ...', self.encode(state_embeds), self.encode(goal_embeds, rotate = True))
+        return (self.encode(state_embeds) * self.encode(goal_embeds, rotate = True)).sum(dim = -1)
 
     def _infonce(self, anchors, positives, extra_negatives = None, rotate_anchors = False):
         anchors = self.encode(anchors, rotate = rotate_anchors)
@@ -162,15 +174,14 @@ class FIFOBuffer:
         probs = self._length_probs()
         return torch.multinomial(probs, batch_size, replacement = True, generator = generator).tolist()
 
-    def _sample_positions(self, traj_indices, generator = None):
-        return [
-            int(torch.randint(0, len(self.trajectories[traj_index].states), (1,), generator = generator).item())
-            for traj_index in traj_indices
-        ]
+    def _sample_positions(self, lengths, *, exclude_last = False, generator = None):
+        upper = (lengths - int(exclude_last)).clamp(min = 1)
+        return (torch.rand(len(lengths), generator = generator) * upper).long()
 
     def sample_states(self, batch_size, *, generator = None):
         traj_indices = self._sample_indices(batch_size, generator = generator)
-        positions = self._sample_positions(traj_indices, generator = generator)
+        lengths = torch.tensor([len(self.trajectories[i].states) for i in traj_indices])
+        positions = self._sample_positions(lengths, generator = generator).tolist()
         return safe_stack([
             self.trajectories[traj_index].states[position]
             for traj_index, position in zip(traj_indices, positions)
@@ -186,14 +197,12 @@ class FIFOBuffer:
         has_actions = num_with_actions > 0
 
         traj_indices = self._sample_indices(batch_size, generator = generator)
-        starts = self._sample_positions(traj_indices, generator = generator)
+        lengths = torch.tensor([len(self.trajectories[i].states) for i in traj_indices])
 
-        offsets = torch.empty(batch_size).geometric_(1. - discount).long().tolist() if discount < 1. else [1] * batch_size
-
-        goals = [
-            min(start + offset, len(self.trajectories[traj_index].states) - 1)
-            for traj_index, start, offset in zip(traj_indices, starts, offsets)
-        ]
+        starts = self._sample_positions(lengths, exclude_last = True, generator = generator)
+        remaining = (lengths - 1 - starts).clamp(min = 0)
+        goals = (starts + truncated_geometric(remaining, discount, generator = generator)).tolist()
+        starts = starts.tolist()
 
         states = safe_stack([
             self.trajectories[traj_index].states[start]
@@ -236,7 +245,7 @@ class XJepaCRLLearner:
         self.encoder = default(encoder, agent.state_encoder if train_encoder else agent.ema_state_encoder)
 
         dim = default(dim, agent.get_world_model().model.dim)
-        self.critic = default(critic, HypersphericalInfoNCE(dim, **critic_kwargs))
+        self.critic = default(critic, HypersphericalInfoNCE(dim, **critic_kwargs)).to(agent.device)
 
         self.optimizer = torch.optim.Adam(self.parameters(), lr = lr)
 
@@ -249,7 +258,11 @@ class XJepaCRLLearner:
         return params
 
     def encode(self, states):
-        embed, _, _ = self.agent.encode_states(self.encoder, states)
+        states = tree_map_tensor_to_device(states, self.agent.device)
+
+        with torch.set_grad_enabled(self.train_encoder):
+            embed, _, _ = self.agent.encode_states(self.encoder, states)
+
         return embed
 
     def loss(self, batch):
@@ -311,6 +324,7 @@ def c_slerp_plan(
     waypoint_temperature = 0.1,
     entropy_weight = 0.,
     threshold = 0.4,
+    reached_threshold = 0.55,
     epsilon = 1e-7,
     score_fn = None,
     generator = None
@@ -343,7 +357,7 @@ def c_slerp_plan(
 
     if num_selected_waypoints > 0:
         fractions = torch.arange(1, num_selected_waypoints + 1, device = device, dtype = dtype) / (num_selected_waypoints + 1)
-        interpolated = slerp(state, rotated_goal, fractions, eps = epsilon)
+        interpolated = slerp(state[None], rotated_goal[None], fractions, eps = epsilon)
 
         rotation_powers_k = rotation_powers[:num_selected_waypoints].transpose(-1, -2)
         means = l2norm(einx.dot('n i j, n j -> n i', rotation_powers_k, interpolated))
@@ -358,7 +372,11 @@ def c_slerp_plan(
     if exists(score_fn):
         scores = score_fn(state, waypoints)
         positions = torch.arange(num_selected_waypoints + 1, device = device)
-        selected_index = max(torch.where(scores >= threshold, positions, -1).max().item(), 0)
+        selected_index = torch.where(scores >= threshold, positions, 0).max().item()
+
+        if exists(reached_threshold) and selected_index == 0 and (state * waypoints[0]).sum() > reached_threshold:
+            selected_index = min(1, num_selected_waypoints)
+
         subgoal = waypoints[selected_index]
     else:
         selected_index = subgoal = None
@@ -379,6 +397,10 @@ class SubgoalPlan(NamedTuple):
     method: str
     selected_index: int | None = None
 
+    @property
+    def subgoal(self) -> Tensor:
+        return self.subgoals[default(self.selected_index, 0)]
+
 class SubgoalProposal:
 
     def __init__(
@@ -390,6 +412,7 @@ class SubgoalProposal:
         waypoint_temperature = 0.1,
         entropy_weight = 0.,
         threshold = 0.4,
+        reached_threshold = 0.55,
         epsilon = 1e-7
     ):
         assert method in SUBGOAL_METHODS
@@ -400,13 +423,14 @@ class SubgoalProposal:
         self.waypoint_temperature = waypoint_temperature
         self.entropy_weight = entropy_weight
         self.threshold = threshold
+        self.reached_threshold = reached_threshold
         self.epsilon = epsilon
 
     def propose(self, state_embed, goal_embed, *, rotation = None, score_fn = None, generator = None):
         state_embed, goal_embed = map(l2norm, (state_embed, goal_embed))
 
         if self.method == 'direct':
-            return SubgoalPlan(goal_embed[None], 0, self.method)
+            return SubgoalPlan(goal_embed[None], 0, self.method, selected_index = 0 if exists(score_fn) else None)
 
         if self.method == 'uniform':
             rotation = None
@@ -423,6 +447,7 @@ class SubgoalProposal:
             waypoint_temperature = self.waypoint_temperature,
             entropy_weight = self.entropy_weight,
             threshold = self.threshold,
+            reached_threshold = self.reached_threshold,
             epsilon = self.epsilon,
             score_fn = score_fn,
             generator = generator
@@ -439,12 +464,14 @@ def propose_subgoals(state_embed, goal_embed, method = 'crl', *, rotation = None
 # x-jepa adapter
 
 def subgoal_fitness(subgoal_embed, reduce_horizon = 'sum'):
-    assert subgoal_embed.ndim == 1
+    assert subgoal_embed.ndim in (1, 2)
 
     subgoal = l2norm(subgoal_embed)
+    pattern = 'b p h d, b d -> b p h' if subgoal.ndim == 2 else 'b p h d, d -> b p h'
 
     def fitness(pred_next_encoded_states):
-        score = einx.dot('b p h d, d -> b p h', l2norm(pred_next_encoded_states), subgoal)
+        target = subgoal.to(pred_next_encoded_states)
+        score = einx.dot(pattern, l2norm(pred_next_encoded_states), target)
         return score[..., -1] if reduce_horizon == 'last' else einx.sum('b p h -> b p', score)
 
     return fitness
@@ -456,15 +483,22 @@ class XJepaCRLPlanner:
         self.critic = critic
         self.subgoal_proposal = default(subgoal_proposal, SubgoalProposal(method = 'crl'))
 
+    @torch.no_grad()
     def encode(self, states):
+        states = tree_map_tensor_to_device(states, self.agent.device)
         return l2norm(self.agent.encode_states_noncontextual(states))
 
+    @torch.no_grad()
     def propose_subgoals(self, state, goal, **kwargs):
         assert state.shape[0] == goal.shape[0] == 1
 
         state_embed = self.encode(state)[0]
         goal_embed = self.encode(goal)[0]
-        rotation = self.critic.rotation if exists(self.critic) else None
+        rotation = None
+
+        if exists(self.critic):
+            rotation = self.critic.rotation
+            kwargs.setdefault('score_fn', self.critic.score)
 
         return self.subgoal_proposal.propose(state_embed, goal_embed, rotation = rotation, **kwargs)
 

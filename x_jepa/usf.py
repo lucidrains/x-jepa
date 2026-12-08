@@ -111,12 +111,14 @@ class UniversalSuccessorFeatures(Module):
         ema = True
     ):
         features = self.successor_features(state_latents, actions, discount = discount, ema = ema) if exists(actions) else state_latents
+        rewards = rewards.to(features)
 
         has_single_reward = rewards.ndim < features.ndim
         if has_single_reward:
             rewards = rearrange(rewards, '... -> ... 1')
 
         if exists(mask):
+            mask = mask.to(device = features.device, dtype = torch.bool)
             features = features[mask]
             rewards = rewards[mask]
         else:
@@ -132,6 +134,7 @@ class UniversalSuccessorFeatures(Module):
             rhs = einx.dot('n d, n k -> d k', features, rewards) / max(num_samples, 1)
 
             if exists(prior_task):
+                prior_task = prior_task.to(features)
                 prior = rearrange(prior_task, 'd -> d 1') if prior_task.ndim == 1 else rearrange(prior_task, 'k d -> d k')
                 rhs = rhs + ridge_lambda * prior
 
@@ -158,13 +161,14 @@ class UniversalSuccessorFeatures(Module):
         next_states = default(next_state_latents, state_latents[:, 1:m + 1])[:, :m]
 
         next_actions = default(next_actions, actions[:, 1:m + 1])[:, :m]
-        has_next_action = torch.arange(m, device = states.device) < next_actions.shape[1]
+        has_next_action = repeat(torch.arange(m, device = states.device) < next_actions.shape[1], 'm -> b m', b = states.shape[0])
         next_actions = pad_right_at_dim_to(next_actions, m, dim = 1)
         actions = actions[:, :m]
 
         if exists(mask):
             mask = pad_right_at_dim_to(mask.bool(), m + 1, dim = 1)
             valid = mask[:, :m] & mask[:, 1:m + 1]
+            has_next_action = has_next_action & F.pad(valid[:, 1:], (0, 1), value = False)
         else:
             valid = torch.ones((states.shape[0], m), dtype = torch.bool, device = states.device)
 
@@ -192,7 +196,7 @@ class UniversalSuccessorFeatures(Module):
 
         with torch.no_grad():
             next_feature = einx.where(
-                'm, b m d, b m d -> b m d',
+                'b m, b m d, b m d -> b m d',
                 has_next_action,
                 self.successor_features(next_states, next_actions, discount = gamma, ema = True),
                 next_states
@@ -207,7 +211,7 @@ class UniversalSuccessorFeatures(Module):
         loss = masked_mean(loss, valid, average_mode = 'timestep')
 
         if exists(self.reg) and self.reg_weight > 0. and bool(valid.any()):
-            loss = loss + self.reg_weight * self.reg(states_for_grad[valid])
+            loss = loss + self.reg_weight * self.reg(states[valid])
 
         return loss
 
