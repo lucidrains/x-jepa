@@ -251,14 +251,21 @@ class OrthogonalSubspaces(Module):
         if not self.use_pinv:
             return self.basis
 
-        if not self.training and exists(self._cached_synthesis):
-            return self._cached_synthesis
+        # only cache outside of autograd (a cached graph cannot be backpropagated through twice), and keyed on the basis version, so an update to the basis (say test time adaptation in eval mode) is not served a stale pseudoinverse
+
+        can_cache = not self.training and not torch.is_grad_enabled()
+
+        if can_cache and exists(self._cached_synthesis):
+            basis_version, synthesis = self._cached_synthesis
+
+            if basis_version == self.basis._version:
+                return synthesis
 
         flat_basis = rearrange(self.basis, 'k r d -> (k r) d')
         synthesis = rearrange(torch.linalg.pinv(flat_basis).T, '(k r) d -> k r d', k = self.num_subspaces)
 
-        if not self.training:
-            self._cached_synthesis = synthesis
+        if can_cache:
+            self._cached_synthesis = (self.basis._version, synthesis)
 
         return synthesis
 
