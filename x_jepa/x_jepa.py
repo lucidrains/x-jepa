@@ -4923,13 +4923,19 @@ class Agent(Module):
             flat_state_latents, _ = pack_with_inverse(state_latents_full, '* d')
             flat_actions, _ = pack_with_inverse(orig_actions, '* d') if exists(orig_actions) else (None, None)
 
+            # pair each action with the state it was taken from, within its own trajectory - actions can be one shorter than states
+
+            flat_state_latents_for_actions = None
+
+            if exists(orig_actions):
+                flat_state_latents_for_actions, _ = pack_with_inverse(state_latents_full[:, :orig_actions.shape[1]], '* d')
+
             ind_losses = []
             for intrinsic, frac_grad_fn in zip(self.intrinsics, self.intrinsic_frac_gradients):
                 intrinsic_latents = frac_grad_fn(flat_state_latents)
 
                 if accepts_kwarg(intrinsic.compute_loss, 'actions') and exists(flat_actions):
-                    actions_len = flat_actions.shape[0]
-                    ind_loss = intrinsic.compute_loss(intrinsic_latents[:actions_len], actions = flat_actions)
+                    ind_loss = intrinsic.compute_loss(frac_grad_fn(flat_state_latents_for_actions), actions = flat_actions)
                 else:
                     ind_loss = intrinsic.compute_loss(intrinsic_latents)
 
