@@ -2921,11 +2921,14 @@ class Agent(Module):
         r_sum = returns[idx, t * c] - chunk_discount * returns[idx, t_next_raw]
 
         with torch.no_grad():
-            target = r_sum.clone()
+            # where there is no next step to bootstrap off (the end of an episode or of a training window), keep the
+            # Monte Carlo return G[t*c] = r_sum + gamma^c * G[(t+1)*c] rather than dropping its tail
+
+            target = returns[idx, t * c].clone()
 
             if bootstrap_mask.any():
                 t_next = (t[bootstrap_mask] + 1).clamp(max = num_chunks - 1)
-                target[bootstrap_mask] = target[bootstrap_mask] + chunk_discount * world_model.q_value(
+                target[bootstrap_mask] = r_sum[bootstrap_mask] + chunk_discount * world_model.q_value(
                     latents[idx[bootstrap_mask], t_next],
                     conds[idx[bootstrap_mask], t_next]
                 )

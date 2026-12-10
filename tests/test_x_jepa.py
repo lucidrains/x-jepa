@@ -3325,6 +3325,46 @@ def test_q_learning_loss(temporal_compression, use_lens):
     for p in agent.world_model.model.parameters():
         assert not exists(p.grad), 'q learning must not touch the world model'
 
+def test_q_td_target_keeps_return_tail_without_bootstrap():
+    # the last valid step of a window has no next Q to bootstrap off - its target is the Monte Carlo return of the ladder,
+    # not just the step reward
+
+    gamma = 0.99
+
+    agent = Agent(
+        model = Transformer(dim = 32, depth = 1, causal = True),
+        state_encoder = nn.Linear(4, 32),
+        action_encoder = nn.Linear(2, 32),
+        dim_action = 2,
+        transition_action_space = 'raw',
+        discount_factor = gamma
+    )
+
+    world_model = agent.world_model
+    seen = dict()
+    q_loss = world_model.q_loss
+
+    def record_targets(logits, targets, **kwargs):
+        seen['targets'] = targets.detach().clone()
+        return q_loss(logits, targets, **kwargs)
+
+    world_model.q_loss = record_targets
+
+    # a truncated window of 6 states, reward 1 per step, bootstrap value 100 after the last state
+
+    seq_len = 6
+    returns = torch.zeros(seq_len)
+    running = 100.
+
+    for step in reversed(range(seq_len)):
+        running = 1. + gamma * running
+        returns[step] = running
+
+    agent.q_learning_loss(torch.randn(1, seq_len, 4), torch.randn(1, seq_len - 1, 2).tanh(), returns[None])
+
+    targets = seen['targets'][0]
+    assert targets[-1].item() == pytest.approx(returns[seq_len - 2].item())
+
 @param('temporal_compression', (1, 2))
 def test_q_filtered_seeding(temporal_compression):
     dim = 16
