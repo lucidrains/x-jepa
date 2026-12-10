@@ -1174,6 +1174,45 @@ def test_world_model_with_intrinsics(has_actions):
 
     assert planned_actions.shape == (2, 3, action_dim)
 
+def test_intrinsics_pair_each_action_with_its_own_state():
+    # with one fewer action than states, every action must meet the state it was taken from, in its own trajectory
+
+    from x_jepa.intrinsic import CoinFlipNetwork
+
+    torch.manual_seed(0)
+
+    dim, dim_action, batch, num_states = 32, 2, 3, 4
+
+    coin_flip_network = CoinFlipNetwork(MLP(dim + dim_action, 32, 8), dim = 8, accepts_actions = True)
+
+    seen = dict()
+    compute_loss = coin_flip_network.compute_loss
+
+    def record(states, actions = None, **kwargs):
+        seen.update(states = states.detach().clone(), actions = actions.detach().clone())
+        return compute_loss(states, actions = actions, **kwargs)
+
+    coin_flip_network.compute_loss = record
+
+    agent = Agent(
+        model = Transformer(dim = dim, depth = 1, causal = True),
+        state_encoder = nn.Linear(4, dim),
+        action_encoder = nn.Linear(dim_action, dim),
+        dim_action = dim_action,
+        transition_action_space = 'raw',
+        intrinsics = coin_flip_network
+    )
+
+    states = torch.randn(batch, num_states, 4)
+    actions = torch.randn(batch, num_states - 1, dim_action).tanh()
+
+    _, _, outputs = agent(states, actions, behavior_clone = False, return_outputs = True)
+
+    state_latents = outputs['state_latents_full']
+
+    assert_close(seen['states'], rearrange(state_latents[:, :num_states - 1], 'b t d -> (b t) d'))
+    assert_close(seen['actions'], rearrange(actions, 'b t d -> (b t) d'))
+
 def test_reflexive_actor_and_planning():
     dim = 128
     dim_action = 4
