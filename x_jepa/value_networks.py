@@ -656,11 +656,19 @@ class FlowValue(ValueHead):
         returns,
         cond = None,
         mask = None,
-        average_mode = 'timestep'
+        average_mode = 'timestep',
+        discount = None,
+        transition_risk = None,
+        value_risk = None
     ):
         assert exists(cond), 'cond = (state_tokens, state_latents) is required for the flow value loss'
 
         state_tokens, state_latents = cond
+
+        # condition the same way as forward, so the flow is trained on what it is sampled with, and the discount / risk embedders are learned
+
+        state_tokens = self.condition_tokens(state_tokens, discount, transition_risk, value_risk, ema = False)
+
         flat_conditioning = rearrange(self.condition(state_tokens, state_latents), '... feature -> (...) feature')
 
         flat_returns = rearrange(returns, '... -> (...) 1')

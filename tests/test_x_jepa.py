@@ -3280,6 +3280,45 @@ def test_flow_value_network():
     mean = samples.mean(dim = -1)
     assert (mean - target).abs().mean().item() < 0.6, f'flow mean should track the target return, got {(mean - target).abs().mean().item():.3f}'
 
+def test_flow_value_loss_is_conditioned_like_sampling():
+    # the flow must be trained on the same discount / risk conditioning it is sampled with,
+    # otherwise the discount embedder gets no gradient and UVFA discounts are ignored
+
+    from x_jepa.value_networks import FlowValue
+
+    torch.manual_seed(0)
+
+    dim, dim_state_latent, batch = 16, 8, 64
+
+    flow_value = FlowValue(dim = dim, dim_state_latent = dim_state_latent, discount_factor = 0.99, num_steps = 8, num_samples = 64)
+
+    tokens = torch.randn(batch, 1, dim)
+    latents = torch.randn(batch, 1, dim_state_latent)
+
+    discount = torch.rand(batch) * 0.5 + 0.5
+    loss = flow_value.compute_loss(None, torch.randn(batch, 1), cond = (tokens, latents), discount = discount)
+    loss.backward()
+
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in flow_value.discount_embedder.parameters())
+
+    # learn the return of a constant reward of 1, which is 1 / (1 - gamma), for two discounts
+
+    optimizer = torch.optim.Adam(flow_value.parameters(), lr = 3e-3)
+
+    for _ in range(600):
+        gamma = torch.where(torch.rand(batch) < 0.5, 0.5, 0.9)
+        target = (1. / (1. - gamma))[:, None]
+        loss = flow_value.compute_loss(None, target, cond = (tokens, latents), discount = gamma)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    with torch.no_grad():
+        means = [flow_value.mean_and_uncertainty(flow_value(tokens, latents, discount = torch.full((batch,), gamma)))[0].mean().item() for gamma in (0.5, 0.9)]
+
+    assert abs(means[0] - 2.) < 1.
+    assert abs(means[1] - 10.) < 2.
+
 # Q-filtered actor seeding e2e - Giridhar et al. https://arxiv.org/abs/2608.21204
 
 @param('temporal_compression', (1, 2))
