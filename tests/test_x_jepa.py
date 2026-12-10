@@ -3428,6 +3428,37 @@ def test_q_filtered_seeding(temporal_compression):
     assert filtered_mean > plain_mean + 0.3, \
         f'Q-filtered seeding should beat plain actor seeding: plain {plain_mean:+.3f} vs Q {filtered_mean:+.3f}'
 
+def test_orthogonal_subspaces_synthesis_cache_in_eval():
+    # in eval mode (e.g. test time adaptation under temp_eval) the synthesis basis must not reuse a pseudoinverse
+    # whose graph was freed by a backward, nor go stale after the basis is updated
+
+    from x_jepa.regularizers import OrthogonalSubspaces
+
+    torch.manual_seed(0)
+
+    subspaces = OrthogonalSubspaces(dim = 8, num_subspaces = 2).eval()
+    optimizer = torch.optim.SGD(subspaces.parameters(), lr = 1e-1)
+
+    state = torch.randn(4, 8)
+    residual = torch.randn(4, 8)
+
+    for _ in range(3):
+        loss = subspaces.add_residual(state, residual).square().sum()
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    def fresh_synthesis():
+        flat_basis = rearrange(subspaces.basis, 'k r d -> (k r) d')
+        return rearrange(torch.linalg.pinv(flat_basis).T, '(k r) d -> k r d', k = 2)
+
+    with torch.no_grad():
+        assert_close(subspaces.synthesis_basis, fresh_synthesis())
+
+        subspaces.basis.add_(torch.randn_like(subspaces.basis) * 0.1)
+        assert_close(subspaces.synthesis_basis, fresh_synthesis())
+
+
 @param('transition_type', ('prefix', 'mlp'))
 @param('use_reg', (False, True))
 def test_world_model_orthogonal_subspaces(transition_type, use_reg):
