@@ -4872,7 +4872,8 @@ class Agent(Module):
                 returns_tensor,
                 cond = cap_at_seq_len((val_state_tokens, val_state_latents), seq_len),
                 mask = val_loss_mask,
-                average_mode = masked_loss_average_mode
+                average_mode = masked_loss_average_mode,
+                **filter_kwargs_for_fn(self.value_network.compute_loss, discount = discounts)
             )
 
             plan_cond = (ema_encoded_state.detach(), state_latents_full.detach())
@@ -4883,7 +4884,8 @@ class Agent(Module):
                 returns_tensor,
                 cond = cap_at_seq_len(plan_cond, seq_len),
                 mask = val_loss_mask,
-                average_mode = masked_loss_average_mode
+                average_mode = masked_loss_average_mode,
+                **filter_kwargs_for_fn(self.value_network.compute_loss, discount = discounts)
             )
 
             value_loss = (value_loss + plan_value_loss) * 0.5
