@@ -30,15 +30,18 @@ class Experience(NamedTuple):
 
 # fn inspection helpers
 
+def unwrap_fn(fn):
+    return fn.forward if isinstance(fn, torch.nn.Module) else fn
+
 def accepts_kwarg(fn, kwarg: str) -> bool:
     if not exists(fn):
         return False
-    return kwarg in inspect.signature(fn).parameters
+    return kwarg in inspect.signature(unwrap_fn(fn)).parameters
 
 def filter_kwargs_for_fn(fn, **kwargs):
     if not exists(fn):
         return dict()
-    params = inspect.signature(fn).parameters
+    params = inspect.signature(unwrap_fn(fn)).parameters
     return {k: v for k, v in kwargs.items() if k in params}
 
 # helper functions

@@ -377,3 +377,39 @@ Explorations into some of the approaches advocated by Yann LeCun, and just a mor
     url     = {https://arxiv.org/abs/2211.07819},
 }
 ```
+
+```bibtex
+@misc{kuhn2026levjepa,
+    title   = {LeVJEPA: Efficient & Scalable Video Pretraining without the Heuristics},
+    author  = {Lukas Kuhn and Lucas Maes and Giuseppe Serra and Quentin Le Lidec and Yann LeCun and Randall Balestriero and Florian Buettner},
+    year    = {2026},
+    eprint  = {2608.27395},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CV},
+    url     = {https://arxiv.org/abs/2608.27395},
+}
+```
+
+```bibtex
+@misc{liu2026scalinglawslevjepa,
+    title   = {Scaling Laws for End-to-End LeVJEPA Pretraining: Compute- and Data-Efficient Representation Learning},
+    author  = {Andy Zeyi Liu and Haoran Sun and Yagiz Devre and Lukas Kuhn and Michael Li and Lucas Maes and Lucas Baker and Randall Balestriero and John Sous},
+    year    = {2026},
+    eprint  = {2612.06223},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2612.06223},
+}
+```
+
+```bibtex
+@misc{richemond2020byolworks,
+    title   = {BYOL works even without batch statistics},
+    author  = {Pierre H. Richemond and Jean-Bastien Grill and Florent Altché and Corentin Tallec and Florian Strub and Andrew Brock and Samuel Smith and Soham De and Razvan Pascanu and Bilal Piot and Michal Valko},
+    year    = {2020},
+    eprint  = {2010.10241},
+    archivePrefix = {arXiv},
+    primaryClass = {stat.ML},
+    url     = {https://arxiv.org/abs/2010.10241},
+}
+```

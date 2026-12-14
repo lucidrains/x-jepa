@@ -17,6 +17,12 @@ from x_jepa.test_time import (
 )
 
 from x_jepa.regularizers import (
+    SigReg,
+    VISReg,
+    sigreg_loss,
+    WeightStandardizedLinear,
+    LeVJEPA,
+    LeVJEPALosses,
     OrthogonalSubspaces,
     factor_activity_loss,
     encoder_variance_loss

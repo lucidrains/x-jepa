@@ -1,20 +1,25 @@
+from copy import deepcopy
 import pytest
 param = pytest.mark.parametrize
 
 import torch
 from torch import nn, tensor, cat
 import torch.nn.functional as F
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.testing import assert_close
 
 from einops import reduce, rearrange
 from einops.layers.torch import Rearrange
+from torch_einops_utils.shape import size, is_shape
 
 from x_mlps_pytorch import MLP
 
 from x_jepa.x_jepa import Agent, WorldModel, Transformer, Actor, exists, AgentRolloutWrapper, TTTMetaLearningLoss, PrefixStateTransition, compressed_lane_bounds
 from x_jepa.log_depth_recurrent import LogDepthRecurrentModel
 from x_jepa.min_gru import minGRUBlocks
-from x_jepa.regularizers import SigReg, VISReg, uniform_wasserstein_loss
+from x_jepa.regularizers import SigReg, VISReg, LeVJEPA, WeightStandardizedLinear, sigreg_loss, visreg_loss, uniform_wasserstein_loss
 from x_jepa.goals import GoalGenerator
 from x_jepa.flow_matching import FlowMatching
 from x_jepa.latent_action_model import LatentActionModel
@@ -4229,3 +4234,266 @@ def test_learnability_gate_noisy_tv():
 
     cf = CoinFlipNetwork(net = nn.Linear(dim, dim), dim = dim)
     assert cf.compute_bonus(torch.randn(2, 5, dim)).shape == (2, 5)
+
+def sigreg_ddp_worker(rank, world_size, store_path):
+    dist.init_process_group(
+        'gloo',
+        store = dist.FileStore(store_path, world_size),
+        rank = rank,
+        world_size = world_size
+    )
+
+    try:
+        for splits in ((4, 4), (5, 3), (8, 0), (0, 0)):
+            torch.manual_seed(0)
+            x_full = torch.randn(3, sum(splits), 16)
+            net = nn.Linear(16, 16)
+            ref = deepcopy(net)
+
+            ddp = DDP(net)
+            x_local = x_full.split(splits, dim = 1)[rank]
+
+            # distinct seeds per rank verify projection broadcast
+
+            torch.manual_seed(1234 + rank * 777)
+            loss = sigreg_loss(ddp(x_local), num_slices = 32, flatten = False)
+            loss.backward()
+
+            if rank == 0:
+                torch.manual_seed(1234)
+                ref_loss = sigreg_loss(ref(x_full), num_slices = 32, flatten = False, distributed = False)
+                ref_loss.backward()
+
+                assert_close(loss, ref_loss, atol = 1e-5, rtol = 1e-4)
+                assert_close(net.weight.grad, ref.weight.grad, atol = 1e-5, rtol = 1e-4)
+                assert_close(net.bias.grad, ref.bias.grad, atol = 1e-5, rtol = 1e-4)
+    finally:
+        dist.destroy_process_group()
+
+def test_sigreg_distributed(tmp_path):
+    mp.spawn(sigreg_ddp_worker, args = (2, str(tmp_path / 'store')), nprocs = 2, join = True)
+
+def test_levjepa_sigreg_and_projector():
+    # dtypes, per-view flatten, empty guard
+
+    for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+        x = torch.randn(3, 6, 16, dtype = dtype)
+        assert torch.isfinite(sigreg_loss(x, num_slices = 32, flatten = False))
+        assert torch.isfinite(visreg_loss(x, num_slices = 32, flatten = False))
+
+    assert sigreg_loss(torch.empty(0, 16), num_slices = 16).item() == 0.
+    assert visreg_loss(torch.empty(0, 16), num_slices = 16).item() == 0.
+
+    # projector norms and view alignment
+
+    encoder = nn.Linear(12, 24)
+    x = torch.randn(4, 12) * 5.
+
+    projector_configs = [
+        (dict(), nn.Linear, nn.BatchNorm1d),
+        (dict(use_batch_norm = False), nn.Linear, nn.RMSNorm),
+        (dict(use_batch_norm = False, norm_fn = nn.LayerNorm, use_weight_standardization = True), WeightStandardizedLinear, nn.LayerNorm),
+        (dict(use_batch_norm = False, norm_fn = lambda d: nn.GroupNorm(4, d), use_weight_standardization = True), WeightStandardizedLinear, nn.GroupNorm)
+    ]
+
+    for kwargs, linear_cls, norm_cls in projector_configs:
+        ssl = LeVJEPA(
+            encoder,
+            dim = 24,
+            projection_hidden = 48,
+            projection_dim = 16,
+            num_target_aug_views = 2,
+            drop_ratio = 0.,
+            reg_loss_kwargs = dict(num_slices = 32),
+            **kwargs
+        )
+
+        assert isinstance(ssl.projector[0], linear_cls)
+        assert isinstance(ssl.projector[1], norm_cls)
+
+        total, breakdown = ssl(x, return_loss_breakdown = True)
+        assert_close(total, breakdown.invariance_loss + breakdown.sigreg_loss)
+
+        if not kwargs.get('use_batch_norm', True):
+            assert breakdown.invariance_loss.item() < 1e-10
+
+        total.backward()
+
+    # invariance loss excludes source self-comparison
+
+    shifted = LeVJEPA(
+        encoder,
+        dim = 24,
+        augment_tgt = lambda t: t + 2.,
+        projection_hidden = 48,
+        projection_dim = 16,
+        drop_ratio = 0.,
+        use_batch_norm = False,
+        reg_loss_kwargs = dict(num_slices = 32)
+    )
+
+    _, breakdown = shifted(x, return_loss_breakdown = True)
+
+    with torch.no_grad():
+        expected = F.mse_loss(shifted.projector(encoder(x + 2.)), shifted.projector(encoder(x)))
+        assert_close(breakdown.invariance_loss, expected, atol = 1e-5, rtol = 1e-4)
+
+@param('reg_type', ('sigreg', 'visreg'))
+def test_perception_ssl_e2e(reg_type):
+    torch.manual_seed(0)
+    dim = 32
+    reg = SigReg(num_slices = 32) if reg_type == 'sigreg' else VISReg(num_slices = 32)
+
+    class VideoEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dim = dim
+            self.proj = nn.Linear(48, dim)
+            self.cls = nn.Parameter(torch.randn(dim))
+            self.drop_ratios = []
+
+        def forward(self, video, drop_ratio = None):
+            self.drop_ratios.append(drop_ratio)
+
+            is_single_frame = is_shape(video, 'b c h w')
+            if is_single_frame:
+                video = rearrange(video, 'b c h w -> b 1 c h w')
+
+            batch = size(video, '[b] ...')
+            frames = size(video, 'b [t] ...')
+
+            patches = rearrange(video, 'b t c (hp p1) (wp p2) -> b (t hp wp) (c p1 p2)', p1 = 4, p2 = 4)
+            tokens = self.proj(patches)
+
+            if exists(drop_ratio) and drop_ratio > 0.:
+                num_keep = max(1, int(round(size(tokens, 'b [n] d') * (1. - drop_ratio))))
+                return self.cls.expand(batch, -1) + tokens[:, :num_keep].mean(dim = 1)
+
+            out = reduce(tokens, 'b (t p) d -> b t d', 'mean', t = frames)
+            return rearrange(out, 'b 1 d -> b d') if is_single_frame else out
+
+    # single-modality: pretrain -> masked joint train -> plan
+
+    state_encoder = nn.Linear(8, dim)
+    action_encoder = nn.Linear(3, dim)
+
+    agent = Agent(
+        state_encoder = state_encoder,
+        action_encoder = action_encoder,
+        model = Transformer(dim = dim, depth = 1, causal = True),
+        dim_action = 3,
+        reg = reg,
+        perception_ssl_kwargs = dict(
+            augment_tgt = lambda x: x + 0.2 * torch.randn_like(x),
+            num_target_aug_views = 2,
+            projection_hidden = 64,
+            projection_dim = 16,
+            use_batch_norm = False,
+            norm_fn = nn.LayerNorm,
+            use_weight_standardization = True
+        )
+    )
+
+    states = torch.randn(2, 6, 8, requires_grad = True)
+    actions = torch.randn(2, 5, 3).tanh()
+    lens = torch.tensor([6, 3])
+
+    ssl_loss, _ = agent.compute_perception_ssl(states)
+    ssl_loss.backward()
+    assert exists(state_encoder.weight.grad) and state_encoder.weight.grad.abs().sum() > 0.
+    assert not exists(action_encoder.weight.grad)
+
+    agent.zero_grad()
+    states.grad = None
+    _, losses = agent(states, actions, lens = lens)
+    losses.perception_ssl.backward()
+    assert states.grad[1, 3:].abs().sum() == 0.
+    assert states.grad[1, :3].abs().sum() > 0.
+
+    agent.zero_grad()
+    total, _ = agent(states.detach(), actions, lens = lens)
+    total.backward()
+    agent.update()
+
+    planned = agent.plan(
+        states.detach()[:, :2],
+        actions[:, :1],
+        goal_state = states.detach()[:, -1],
+        horizon = 2,
+        generations = 2,
+        pop_size = 16
+    )
+    assert planned.shape == (2, 2, 3)
+
+    # multimodal stereo + differing resolutions + eval drop_ratio + plan
+
+    video_encoder = VideoEncoder()
+
+    multimodal_agent = Agent(
+        state_encoder = [video_encoder, nn.Linear(5, dim), nn.Linear(6, dim)],
+        action_encoder = nn.Linear(4, dim),
+        model = Transformer(dim = dim, depth = 1, causal = True),
+        dim_action = 4,
+        num_sensory_views = (2, 1, 1),
+        cross_sensory_align_pairs = [(0, 1), (0, 2)],
+        cross_sensory_align_sigreg_weight = 0.06,
+        reg = reg,
+        perception_ssl = [
+            LeVJEPA(
+                dim = dim,
+                augment_tgt = lambda v: v[..., :8, :8] + 0.1 * torch.randn_like(v[..., :8, :8]),
+                num_target_aug_views = 2,
+                projection_hidden = 64,
+                projection_dim = 16,
+                drop_ratio = 0.75
+            ),
+            LeVJEPA(
+                dim = dim,
+                augment_tgt = lambda x: x + 0.1 * torch.randn_like(x),
+                num_target_aug_views = 2,
+                projection_hidden = 64,
+                projection_dim = 16,
+                use_batch_norm = False
+            ),
+            None
+        ]
+    )
+
+    multimodal_states = (
+        (torch.randn(2, 4, 3, 16, 16), torch.randn(2, 4, 3, 16, 16)),
+        torch.randn(2, 4, 5),
+        torch.randn(2, 4, 6)
+    )
+    multimodal_actions = torch.randn(2, 3, 4).tanh()
+
+    multimodal_agent.eval()
+    video_encoder.drop_ratios.clear()
+    val_loss, _ = multimodal_agent.compute_perception_ssl(multimodal_states)
+    assert torch.isfinite(val_loss) and video_encoder.drop_ratios == [0.75, 0.75]
+
+    multimodal_agent.train()
+    total, losses = multimodal_agent(multimodal_states, multimodal_actions, lens = torch.tensor([4, 3]))
+    assert torch.isfinite(total) and len(losses.perception_ssl_breakdown) == 2
+    total.backward()
+    multimodal_agent.update()
+
+    goal_state = (
+        (multimodal_states[0][0][:, -1], multimodal_states[0][1][:, -1]),
+        multimodal_states[1][:, -1],
+        multimodal_states[2][:, -1]
+    )
+    prefix_states = (
+        (multimodal_states[0][0][:, :2], multimodal_states[0][1][:, :2]),
+        multimodal_states[1][:, :2],
+        multimodal_states[2][:, :2]
+    )
+
+    planned = multimodal_agent.plan(
+        prefix_states,
+        multimodal_actions[:, :1],
+        goal_state = goal_state,
+        horizon = 2,
+        generations = 2,
+        pop_size = 16
+    )
+    assert planned.shape == (2, 2, 4) and torch.isfinite(planned).all()

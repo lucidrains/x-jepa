@@ -46,12 +46,13 @@ from torch_einops_utils import (
 )
 
 from torch_einops_utils.device import module_device
+from torch_einops_utils.shape import shape, size, is_shape
 
 from PoPE_pytorch import PoPE, apply_pope_to_qk
 from env_ssl_wrapper import compose_env
 
 from x_jepa.utils import Experience, masked_mean, accepts_kwarg, filter_kwargs_for_fn
-from x_jepa.regularizers import SigReg, uniform_wasserstein_loss, temporal_straightening_loss, OrthogonalSubspaces, factor_activity_loss, encoder_variance_loss
+from x_jepa.regularizers import SigReg, LeVJEPA, uniform_wasserstein_loss, temporal_straightening_loss, OrthogonalSubspaces, factor_activity_loss, encoder_variance_loss
 from x_jepa.min_gru import minGRUBlocks
 from x_jepa.goals import GoalGenerator
 from x_jepa.flow_matching import FlowMatching
@@ -104,7 +105,9 @@ Losses = namedtuple('Losses', [
     'cross_sensory_align_breakdown',
     'intrinsics',
     'intrinsics_breakdown',
-    'usf'
+    'usf',
+    'perception_ssl',
+    'perception_ssl_breakdown'
 ])
 
 CrossSensoryPairLoss = namedtuple('CrossSensoryPairLoss', ['src', 'tgt', 'loss'])
@@ -128,6 +131,9 @@ def divisible_by(num, den):
 
 def identity(t):
     return t
+
+def apply_mask(t, mask):
+    return t[mask] if exists(mask) else t
 
 def is_empty(t):
     return len(t) == 0
@@ -2186,7 +2192,11 @@ class Agent(Module):
         usf_ema_beta = None,
         usf_discount_factor = None,
         usf_frac_gradient = 0.,
-        usf_reg_weight = 0.
+        usf_reg_weight = 0.,
+        # perception ssl (levjepa)
+        perception_ssl: bool | Module | Sequence[Module | None] | None = None,
+        perception_ssl_loss_weight: float = 1.,
+        perception_ssl_kwargs: dict | None = None
     ):
         super().__init__()
 
@@ -2536,6 +2546,25 @@ class Agent(Module):
         self.has_action_latent_wasserstein_loss = action_latent_wasserstein_loss_weight > 0.
         self.has_temporal_straightening_loss = temporal_straightening_loss_weight > 0.
 
+        # perception ssl
+
+        num_encoders = len(self.state_encoder)
+        self.perception_ssl_loss_weight = perception_ssl_loss_weight
+
+        if not exists(perception_ssl):
+            perception_ssl = exists(perception_ssl_kwargs)
+
+        if isinstance(perception_ssl, bool):
+            kwargs = default(perception_ssl_kwargs, dict())
+            perception_ssl = [LeVJEPA(dim = dim, **kwargs) for _ in range(num_encoders)] if perception_ssl else []
+        else:
+            if not isinstance(perception_ssl, (list, tuple, ModuleList)):
+                perception_ssl = [perception_ssl]
+            assert len(perception_ssl) == num_encoders, f'perception_ssl length ({len(perception_ssl)}) must match number of state encoders ({num_encoders})'
+
+        self.perception_ssl = ModuleList(perception_ssl)
+        self.has_perception_ssl = perception_ssl_loss_weight > 0. and any(map(exists, perception_ssl))
+
         # universal successor features over the final contextual state latent
 
         self.usf_loss_weight = usf_loss_weight
@@ -2680,7 +2709,7 @@ class Agent(Module):
                 if exists(view_emb):
                     embed = einx.add('v ... d, v d -> v ... d', embed, view_emb)
 
-                sensory_for_alignment.append(rearrange(embed, 'v b n d -> b n (v d)'))
+                sensory_for_alignment.append(rearrange(embed, 'v b ... d -> b ... (v d)'))
             else:
                 sensory_for_alignment.append(embed)
 
@@ -2710,6 +2739,40 @@ class Agent(Module):
         encoder = self.ema_state_encoder if ema else self.state_encoder
         embed, _, _ = self.encode_states(encoder, states)
         return embed
+
+    def compute_perception_ssl(
+        self,
+        states: States,
+        mask: Tensor | None = None
+    ):
+        if not self.has_perception_ssl:
+            return self.zero, tuple()
+
+        raw_states = [states] if is_tensor(states) else states
+        losses, breakdowns = [], []
+
+        for ssl, encoder, state, views in zip(self.perception_ssl, self.state_encoder, raw_states, self.num_sensory_views):
+            if not exists(ssl):
+                continue
+
+            ssl_mask = mask
+            if views > 1:
+                state = rearrange(list(state), 'v b ... -> (v b) ...')
+                ssl_mask = maybe(repeat)(mask, 'b n -> (v b) n', v = views)
+
+            out = ssl(state, **filter_kwargs_for_fn(
+                ssl,
+                encoder = encoder,
+                mask = ssl_mask,
+                reg = self.reg,
+                return_loss_breakdown = True
+            ))
+            ssl_loss, breakdown = out if isinstance(out, tuple) else (out, None)
+
+            losses.append(ssl_loss)
+            breakdowns.append(breakdown)
+
+        return sum(losses) / len(losses), tuple(breakdowns)
 
     def add_actor(self, name: str, actor: Module, actor_loss_weight = 1.0):
         self.actors[name] = actor
@@ -3546,7 +3609,9 @@ class Agent(Module):
             encoded_goal, _, _ = self.encode_states(self.ema_state_encoder, goal_state)
             encoded_goal = rearrange(encoded_goal, 'b d -> b 1 1 d')
 
-            goal_tokens, _, _ = self.encode_states(self.state_encoder, [rearrange(g, 'b ... -> b 1 ...') if g.ndim == 2 else g for g in goal_state])
+            goal_tokens, _, _ = self.encode_states(self.state_encoder, goal_state)
+            if is_shape(goal_tokens, 'b d'):
+                goal_tokens = rearrange(goal_tokens, 'b d -> b 1 d')
             goal_embeds = prompt_model(self.state_linear_rnn(goal_tokens))
             goal_latent = rearrange(self.to_state_latent(goal_embeds[:, -1]), 'b d -> b 1 1 d')
 
@@ -4466,7 +4531,8 @@ class Agent(Module):
 
         device = self.device
 
-        (batch, state_len), action_len = first_tensor(states).shape[:2], actions.shape[1]
+        batch, state_len = shape(first_tensor(states), '[b n] ...')
+        action_len = size(actions, 'b [n] ...')
         assert action_len in {state_len, state_len - 1}
 
         if exists(lens):
@@ -4497,7 +4563,8 @@ class Agent(Module):
         if has_temporal_compression and world_model.transition_is_prefix:
             transition_action_cond, _ = self.chunked_transition_actions(actions, state_len, temporal_compression)
 
-        (batch, state_len), action_len = first_tensor(states).shape[:2], orig_actions.shape[1]
+        batch, state_len = shape(first_tensor(states), '[b n] ...')
+        action_len = size(orig_actions, 'b [n] ...')
         valid_target_mask = mask[:, 1:] if exists(mask) else None
         valid_input_mask = mask[:, :-1] if exists(mask) else None
         actions = pad_right_at_dim_to(orig_actions, state_len, dim = 1)
@@ -4580,8 +4647,8 @@ class Agent(Module):
 
             if self.has_align_pre_state_action_repr_sigreg:
                 align_pre_state_action_repr_sigreg_loss = (
-                    self.reg(align_next_state_tokens) +
-                    self.reg(align_action_tokens)
+                    self.reg(apply_mask(align_next_state_tokens, valid_input_mask)) +
+                    self.reg(apply_mask(align_action_tokens, valid_input_mask))
                 ) / 2
 
         # cross sensory alignment (vljepa method)
@@ -4593,24 +4660,19 @@ class Agent(Module):
         if self.has_cross_sensory_align:
             if self.has_cross_sensory_align_sigreg:
                 unique_indices = {idx for pair in self.cross_sensory_align_pairs for idx in pair}
-
-                for idx in unique_indices:
-                    cross_sensory_align_sigreg_loss = cross_sensory_align_sigreg_loss + self.reg(sensory_for_alignment[idx])
-
-                cross_sensory_align_sigreg_loss = cross_sensory_align_sigreg_loss / len(unique_indices)
+                cross_sensory_align_sigreg_loss = sum(
+                    self.reg(apply_mask(sensory_for_alignment[idx], mask))
+                    for idx in unique_indices
+                ) / len(unique_indices)
 
             pair_losses = []
             for (src_idx, tgt_idx), predictor in zip(self.cross_sensory_align_pairs, self.cross_sensory_preds):
-                src_align_tokens = sensory_for_alignment[src_idx]
-                tgt_align_tokens = sensory_for_alignment[tgt_idx]
-
-                pred_tgt = predictor(src_align_tokens)
-                pair_loss = F.mse_loss(pred_tgt, tgt_align_tokens)
-
-                cross_sensory_align_loss = cross_sensory_align_loss + pair_loss
+                pred_tgt = predictor(sensory_for_alignment[src_idx])
+                raw_pair_loss = F.mse_loss(pred_tgt, sensory_for_alignment[tgt_idx], reduction = 'none')
+                pair_loss = masked_mean(raw_pair_loss, mask, average_mode = masked_loss_average_mode)
                 pair_losses.append(CrossSensoryPairLoss(src_idx, tgt_idx, pair_loss))
 
-            cross_sensory_align_loss = cross_sensory_align_loss / len(self.cross_sensory_align_pairs)
+            cross_sensory_align_loss = sum(p.loss for p in pair_losses) / len(pair_losses)
             cross_sensory_align_breakdown = tuple(pair_losses)
 
         # now we interleave the states and actions
@@ -4939,6 +5001,10 @@ class Agent(Module):
                 intrinsics_loss = sum(ind_losses)
                 intrinsics_breakdown = tuple(ind_losses)
 
+        # perception ssl
+
+        perception_ssl_loss, perception_ssl_breakdown = self.compute_perception_ssl(states, mask = mask)
+
         # losses
 
         loss_breakdown = Losses(
@@ -4958,7 +5024,9 @@ class Agent(Module):
             cross_sensory_align_breakdown,
             intrinsics_loss,
             intrinsics_breakdown,
-            usf_loss
+            usf_loss,
+            perception_ssl_loss,
+            perception_ssl_breakdown
         )
 
         total_loss = (
@@ -4974,7 +5042,8 @@ class Agent(Module):
             cross_sensory_align_loss * self.cross_sensory_align_loss_weight +
             cross_sensory_align_sigreg_loss * self.cross_sensory_align_sigreg_weight +
             intrinsics_loss * self.intrinsic_loss_weight +
-            usf_loss * self.usf_loss_weight
+            usf_loss * self.usf_loss_weight +
+            perception_ssl_loss * self.perception_ssl_loss_weight
         )
 
         out = (total_loss, loss_breakdown)
