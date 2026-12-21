@@ -40,6 +40,12 @@ from x_jepa.log_depth_recurrent import LogDepthRecurrentModel
 
 from x_jepa.usf import UniversalSuccessorFeatures
 
+from x_jepa.anchor import (
+    WorldModelAnchor,
+    encode_wm_pair,
+    sync_agent_ema_
+)
+
 from x_jepa.intrinsic import (
     LearnableNovelty,
     LearnableNoveltyReward

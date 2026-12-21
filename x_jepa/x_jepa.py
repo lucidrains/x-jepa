@@ -59,6 +59,7 @@ from x_jepa.flow_matching import FlowMatching
 from x_jepa.intrinsic import SkillLatents, SkillDiscriminator
 from x_jepa.rl import coerce_experience
 from x_jepa.usf import UniversalSuccessorFeatures
+from x_jepa.anchor import WorldModelAnchor, sync_agent_ema_
 
 # constants
 
@@ -107,7 +108,8 @@ Losses = namedtuple('Losses', [
     'intrinsics_breakdown',
     'usf',
     'perception_ssl',
-    'perception_ssl_breakdown'
+    'perception_ssl_breakdown',
+    'anchor'
 ])
 
 CrossSensoryPairLoss = namedtuple('CrossSensoryPairLoss', ['src', 'tgt', 'loss'])
@@ -1926,7 +1928,10 @@ class WorldModel(Module):
                 state_latents = state_latents_full,
                 action_cond = action_cond,
                 next_state_pred = None,
-                pred_next_encoded_state = None
+                plan_state_pred = None,
+                pred_next_encoded_state = None,
+                plan_state_transition_loss = None,
+                next_encoded_state_loss = None
             )
             return (self.zero, wm_loss_breakdown), outputs
 
@@ -1946,7 +1951,7 @@ class WorldModel(Module):
             getattr(self, 'state_transition_beta_distr', None)
         )
 
-        plan_state_transition_loss, _, plan_transition_mask = self._compute_transition_loss(
+        plan_state_transition_loss, plan_state_pred, plan_transition_mask = self._compute_transition_loss(
             self.state_transition_for_planning,
             state_latents,
             transition_action_cond,
@@ -2057,7 +2062,10 @@ class WorldModel(Module):
             state_latents = state_latents,
             action_cond = action_cond,
             next_state_pred = next_state_pred,
-            pred_next_encoded_state = pred_next_encoded_state
+            plan_state_pred = plan_state_pred,
+            pred_next_encoded_state = pred_next_encoded_state,
+            plan_state_transition_loss = plan_state_transition_loss.detach(),
+            next_encoded_state_loss = raw_next_encoded_loss.detach()
         )
 
         return (total_wm_loss, wm_loss_breakdown), outputs
@@ -2196,7 +2204,12 @@ class Agent(Module):
         # perception ssl (levjepa)
         perception_ssl: bool | Module | Sequence[Module | None] | None = None,
         perception_ssl_loss_weight: float = 1.,
-        perception_ssl_kwargs: dict | None = None
+        perception_ssl_kwargs: dict | None = None,
+        # accretive world-model anchoring (pins e & z against O(d) rotational drift)
+        use_anchor = False,
+        anchor_loss_weight = 2.,
+        anchor_every = 4,
+        anchor_kwargs: dict | None = None
     ):
         super().__init__()
 
@@ -2607,7 +2620,20 @@ class Agent(Module):
             )
             self.to_skill_actor_cond = LinearNoBias(dim_skill, dim_state_latent)
 
+        # accretive world-model anchoring
+
+        self.use_anchor = use_anchor
+        self.anchor_loss_weight = anchor_loss_weight
+        self.anchor = WorldModelAnchor(**(dict(anchor_every = anchor_every) | default(anchor_kwargs, dict()))) if use_anchor else None
+
         self.register_buffer('zero', tensor(0.), persistent = False)
+
+    def sync_ema_(self, world_model_index: int = 0):
+        sync_agent_ema_(self, world_model_index = world_model_index)
+
+    def update_anchors(self, states: States, actions = None, **kwargs) -> int:
+        assert exists(self.anchor), 'use_anchor must be True to call update_anchors'
+        return self.anchor.update_anchors(self, states, actions, **kwargs)
 
     def get_skill(self, skill_id):
         assert self.use_diayn, 'use_diayn must be True to call get_skill'
@@ -5005,6 +5031,10 @@ class Agent(Module):
 
         perception_ssl_loss, perception_ssl_breakdown = self.compute_perception_ssl(states, mask = mask)
 
+        # accretive world-model anchor loss
+
+        anchor_loss = self.anchor.loss(self) if (exists(self.anchor) and self.anchor_loss_weight != 0.) else self.zero
+
         # losses
 
         loss_breakdown = Losses(
@@ -5026,7 +5056,8 @@ class Agent(Module):
             intrinsics_breakdown,
             usf_loss,
             perception_ssl_loss,
-            perception_ssl_breakdown
+            perception_ssl_breakdown,
+            anchor_loss
         )
 
         total_loss = (
@@ -5043,7 +5074,8 @@ class Agent(Module):
             cross_sensory_align_sigreg_loss * self.cross_sensory_align_sigreg_weight +
             intrinsics_loss * self.intrinsic_loss_weight +
             usf_loss * self.usf_loss_weight +
-            perception_ssl_loss * self.perception_ssl_loss_weight
+            perception_ssl_loss * self.perception_ssl_loss_weight +
+            anchor_loss * self.anchor_loss_weight
         )
 
         out = (total_loss, loss_breakdown)
